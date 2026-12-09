@@ -1,0 +1,67 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish app
+        run: dotnet publish windows/DistAccel/DistAccel.csproj -c Release -o out
+
+      - name: Download mihomo core
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" `
+                   -Headers @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $asset = $rel.assets | Where-Object { $_.name -match '^mihomo-windows-amd64-compatible-v[\d.]+\.zip$' } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match '^mihomo-windows-amd64-v[\d.]+\.zip$' } | Select-Object -First 1 }
+          if (-not $asset) { throw "找不到 mihomo Windows 版本：$($rel.assets.name -join ', ')" }
+          Write-Host "mihomo $($rel.tag_name): $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile mihomo.zip
+          Expand-Archive mihomo.zip -DestinationPath mihomo
+          New-Item -ItemType Directory -Force out/core | Out-Null
+          $exe = Get-ChildItem mihomo -Recurse -Filter *.exe | Select-Object -First 1
+          Copy-Item $exe.FullName out/core/distaccel-core.exe
+          Set-Content out/core/CORE_VERSION.txt "mihomo $($rel.tag_name) ($($asset.name)) - https://github.com/MetaCubeX/mihomo (GPL-3.0)"
+
+      - name: Download wintun
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
+          Expand-Archive wintun.zip -DestinationPath wintun
+          Copy-Item wintun/wintun/bin/amd64/wintun.dll out/core/wintun.dll
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Remove-Item out/*.pdb -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force dist/DistAccel | Out-Null
+          Copy-Item out/* dist/DistAccel -Recurse
+          Compress-Archive dist/DistAccel -DestinationPath DistAccel-win-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DistAccel-win-x64
+          path: DistAccel-win-x64.zip
+
+      - name: Create release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DistAccel-win-x64.zip
