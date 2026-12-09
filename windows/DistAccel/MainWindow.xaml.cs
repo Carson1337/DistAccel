@@ -15,10 +15,18 @@ public partial class MainWindow : Window
     private readonly CoreManager _core = new();
     private readonly DispatcherTimer _latencyTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly DispatcherTimer _trafficTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _heartbeatTimer = new() { Interval = TimeSpan.FromSeconds(10) };
 
     private string? _token;
     private ConfigResponse? _config;
     private bool _busy;
+    private readonly string _version;
+
+    // 回報給後台：這次連線的 ID、還沒回報的流量、目前速率
+    private string? _sessionId;
+    private long _hbUp, _hbDown;
+    private double _lastUpBps, _lastDownBps;
+    private bool _hbBusy;
 
     // 流量統計（只算走加速節點的連線）
     private readonly Dictionary<string, (long Up, long Down)> _lastConn = new();
@@ -38,11 +46,13 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         LoadLogo();
-        VersionText.Text = "v" + (Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0");
+        _version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
+        VersionText.Text = "v" + _version;
 
         _core.Exited += OnCoreExited;
         _latencyTimer.Tick += async (_, _) => await RefreshLatencyAsync();
         _trafficTimer.Tick += async (_, _) => await RefreshTrafficAsync();
+        _heartbeatTimer.Tick += async (_, _) => await SendHeartbeatAsync();
         Loaded += OnLoaded;
         Closing += OnClosing;
     }
@@ -213,6 +223,12 @@ public partial class MainWindow : Window
             SetConnectedUi();
             _latencyTimer.Start();
             _trafficTimer.Start();
+
+            _sessionId = Guid.NewGuid().ToString();
+            _hbUp = _hbDown = 0;
+            _heartbeatTimer.Interval = TimeSpan.FromSeconds(_config.HeartbeatSec >= 5 ? _config.HeartbeatSec : 10);
+            _heartbeatTimer.Start();
+            await SendHeartbeatAsync();
             await RefreshLatencyAsync();
         }
         catch (CoreException ex)
@@ -227,10 +243,13 @@ public partial class MainWindow : Window
         }
     }
 
-    private void StopAcceleration()
+    private void StopAcceleration(bool sendFinal = true)
     {
         _latencyTimer.Stop();
         _trafficTimer.Stop();
+        _heartbeatTimer.Stop();
+        if (sendFinal) _ = SendFinalHeartbeat();
+        else _sessionId = null;
         _core.Stop();
         SetDisconnectedUi();
     }
@@ -241,6 +260,8 @@ public partial class MainWindow : Window
         {
             _latencyTimer.Stop();
             _trafficTimer.Stop();
+            _heartbeatTimer.Stop();
+            _ = SendFinalHeartbeat();
             SetDisconnectedUi();
             ErrorText.Text = "加速核心意外停止，請再按一次開始。" +
                              (string.IsNullOrWhiteSpace(lastLog) ? "" : "\n" + lastLog);
@@ -251,7 +272,55 @@ public partial class MainWindow : Window
     {
         _latencyTimer.Stop();
         _trafficTimer.Stop();
+        _heartbeatTimer.Stop();
+        try { SendFinalHeartbeat()?.Wait(2000); } catch { /* 關閉時不影響 */ }
         _core.Stop();
+    }
+
+    // ------------------------------------------------------------ 回報給後台
+
+    private async Task SendHeartbeatAsync()
+    {
+        if (_hbBusy || _token is null || _sessionId is null) return;
+        _hbBusy = true;
+        long up = _hbUp, down = _hbDown;
+        try
+        {
+            var r = await _api.HeartbeatAsync(_token, _sessionId, true, up, down, _lastUpBps, _lastDownBps, _version);
+            _hbUp -= up;
+            _hbDown -= down;
+            if (r.Interval >= 5) _heartbeatTimer.Interval = TimeSpan.FromSeconds(r.Interval);
+        }
+        catch (ApiException ex) when (ex.Status is 401 or 403)
+        {
+            // 帳號被停用或登入過期：停止加速並回到登入畫面
+            StopAcceleration(sendFinal: false);
+            Logout(ex.Message);
+        }
+        catch
+        {
+            // 網路暫時不通：流量留著下次一起回報
+        }
+        finally
+        {
+            _hbBusy = false;
+        }
+    }
+
+    /// <summary>告訴後台這次連線結束了（在背景送出，不卡畫面）。</summary>
+    private Task? SendFinalHeartbeat()
+    {
+        if (_token is null || _sessionId is null) return null;
+        var token = _token;
+        var sid = _sessionId;
+        long up = _hbUp, down = _hbDown;
+        _sessionId = null;
+        _hbUp = _hbDown = 0;
+        return Task.Run(async () =>
+        {
+            try { await _api.HeartbeatAsync(token, sid, false, up, down, 0, 0, _version); }
+            catch { /* 送不出去就算了，後台 35 秒沒收到也會判定離線 */ }
+        });
     }
 
     // ------------------------------------------------------------ 延遲
@@ -321,9 +390,13 @@ public partial class MainWindow : Window
 
             _totalUp += dUp;
             _totalDown += dDown;
+            _hbUp += dUp;
+            _hbDown += dDown;
+            _lastUpBps = dUp * 8 / seconds;
+            _lastDownBps = dDown * 8 / seconds;
 
-            InRateText.Text = FormatRate(dDown * 8 / seconds);
-            OutRateText.Text = FormatRate(dUp * 8 / seconds);
+            InRateText.Text = FormatRate(_lastDownBps);
+            OutRateText.Text = FormatRate(_lastUpBps);
             TotalText.Text = $"↓ {FormatBytes(_totalDown)}   ↑ {FormatBytes(_totalUp)}";
         }
         finally

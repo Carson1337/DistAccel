@@ -52,8 +52,51 @@ run_app() {
 FIRST_INSTALL=0
 [[ -f "$DB" ]] || FIRST_INSTALL=1
 
-echo "==> 初始化資料庫"
+echo "==> 初始化／升級資料庫"
 run_app init --entry "$ENTRY"
+
+echo "==> 設定 GeoIP 國家資料庫（DB-IP Lite，每月自動更新）"
+cat > /usr/local/bin/distaccel-geoip <<'GEO'
+#!/usr/bin/env bash
+set -euo pipefail
+DEST=/var/lib/distaccel/geoip.mmdb
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+for m in "$(date -u +%Y-%m)" "$(date -u -d '-1 month' +%Y-%m)"; do
+  if curl -fsSL --max-time 180 "https://download.db-ip.com/free/dbip-country-lite-$m.mmdb.gz" -o "$TMP/g.mmdb.gz"; then
+    gunzip -f "$TMP/g.mmdb.gz"
+    install -o distaccel -g distaccel -m 644 "$TMP/g.mmdb" "$DEST"
+    echo "GeoIP 已更新：$m"
+    exit 0
+  fi
+done
+echo "GeoIP 下載失敗" >&2
+exit 1
+GEO
+chmod 755 /usr/local/bin/distaccel-geoip
+cat > /etc/systemd/system/distaccel-geoip.service <<'EOF2'
+[Unit]
+Description=Update DIST GeoIP database
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/distaccel-geoip
+EOF2
+cat > /etc/systemd/system/distaccel-geoip.timer <<'EOF2'
+[Unit]
+Description=Monthly GeoIP update
+
+[Timer]
+OnCalendar=*-*-03 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF2
+systemctl daemon-reload
+systemctl enable --now distaccel-geoip.timer >/dev/null 2>&1
+/usr/local/bin/distaccel-geoip || echo "（GeoIP 先略過，之後會自動重試；國家欄位暫時顯示「未知」）"
 
 echo "==> 設定 systemd 服務"
 cat > /etc/systemd/system/distaccel.service <<EOF

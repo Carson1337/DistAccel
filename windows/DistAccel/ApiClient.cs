@@ -22,7 +22,12 @@ public sealed record ConfigResponse(
     [property: JsonPropertyName("server")] string Server,
     [property: JsonPropertyName("port")] int Port,
     [property: JsonPropertyName("processes")] List<string> Processes,
-    [property: JsonPropertyName("yaml")] string Yaml);
+    [property: JsonPropertyName("yaml")] string Yaml,
+    [property: JsonPropertyName("heartbeat_sec")] int HeartbeatSec);
+
+public sealed record HeartbeatResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("interval")] int Interval);
 
 public sealed class ApiClient
 {
@@ -48,6 +53,27 @@ public sealed class ApiClient
         return await SendAsync<ConfigResponse>(req);
     }
 
+    /// <summary>回報連線狀態與這段期間的流量（位元組）。401/403 會丟 ApiException。</summary>
+    public async Task<HeartbeatResponse> HeartbeatAsync(
+        string token, string sessionId, bool connected, long up, long down, double upBps, double downBps, string version)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/api/heartbeat")
+        {
+            Content = JsonContent.Create(new
+            {
+                session_id = sessionId,
+                state = connected ? "connected" : "disconnected",
+                up,
+                down,
+                up_bps = upBps,
+                down_bps = downBps,
+                version,
+            }),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return await SendAsync<HeartbeatResponse>(req).ConfigureAwait(false);
+    }
+
     public async Task LogoutAsync(string token)
     {
         try
@@ -67,7 +93,7 @@ public sealed class ApiClient
         HttpResponseMessage resp;
         try
         {
-            resp = await _http.SendAsync(req);
+            resp = await _http.SendAsync(req).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
@@ -82,7 +108,7 @@ public sealed class ApiClient
                 string? detail = null;
                 try
                 {
-                    using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                    using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
                     if (doc.RootElement.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String)
                         detail = d.GetString();
                 }
@@ -93,7 +119,7 @@ public sealed class ApiClient
                 throw new ApiException(status, detail ?? $"伺服器錯誤（{status}）");
             }
 
-            var result = await resp.Content.ReadFromJsonAsync<T>();
+            var result = await resp.Content.ReadFromJsonAsync<T>().ConfigureAwait(false);
             return result ?? throw new ApiException(0, "伺服器回應格式錯誤");
         }
     }
