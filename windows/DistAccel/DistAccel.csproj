@@ -11,7 +11,7 @@
     <AssemblyName>DistAccel</AssemblyName>
     <RootNamespace>DistAccel</RootNamespace>
     <Product>DIST 加速器</Product>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>

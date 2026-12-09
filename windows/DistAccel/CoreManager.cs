@@ -96,20 +96,33 @@ public sealed class CoreManager
         _process = p;
 
         // 等核心準備好（最多 15 秒）
-        var deadline = DateTime.UtcNow.AddSeconds(15);
-        while (DateTime.UtcNow < deadline)
+        try
         {
-            if (p.HasExited)
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (DateTime.UtcNow < deadline)
             {
-                _process = null;
-                throw new CoreException("加速核心啟動失敗：\n" + LastLog());
+                if (p.HasExited)
+                {
+                    _process = null;
+                    throw new CoreException("加速核心啟動失敗：\n" + LastLog());
+                }
+                if (await PingApiAsync()) return;
+                await Task.Delay(300);
             }
-            if (await PingApiAsync()) return;
-            await Task.Delay(300);
-        }
 
-        Stop();
-        throw new CoreException("加速核心啟動逾時：\n" + LastLog());
+            Stop();
+            throw new CoreException("加速核心啟動逾時：\n" + LastLog());
+        }
+        finally
+        {
+            // 核心啟動時已經讀進記憶體了；設定檔裡有連線金鑰，不留在硬碟上
+            TryDelete(configPath);
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); } catch { /* 被占用就算了，下次啟動會覆蓋 */ }
     }
 
     public void Stop()

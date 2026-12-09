@@ -98,6 +98,32 @@ systemctl daemon-reload
 systemctl enable --now distaccel-geoip.timer >/dev/null 2>&1
 /usr/local/bin/distaccel-geoip || echo "（GeoIP 先略過，之後會自動重試；國家欄位暫時顯示「未知」）"
 
+echo "==> 設定每日自動備份（/var/lib/distaccel/backups，保留 14 天）"
+cat > /etc/systemd/system/distaccel-backup.service <<EOF2
+[Unit]
+Description=Backup DIST accelerator database
+
+[Service]
+Type=oneshot
+User=distaccel
+Group=distaccel
+Environment=DISTACCEL_DB=$DB
+ExecStart=$APP_DIR/venv/bin/python $APP_DIR/app.py backup
+EOF2
+cat > /etc/systemd/system/distaccel-backup.timer <<'EOF2'
+[Unit]
+Description=Daily DIST backup
+
+[Timer]
+OnCalendar=*-*-* 05:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF2
+systemctl daemon-reload
+systemctl enable --now distaccel-backup.timer >/dev/null 2>&1
+
 echo "==> 設定 systemd 服務"
 cat > /etc/systemd/system/distaccel.service <<EOF
 [Unit]
@@ -138,6 +164,7 @@ systemctl reload caddy 2>/dev/null || systemctl restart caddy
 sleep 2
 if curl -fsS http://127.0.0.1:8000/api/health >/dev/null; then
   echo "後台運作中 ✅"
+  systemctl start distaccel-backup.service && echo "已先做一次備份 ✅" || echo "（備份失敗，請看 journalctl -u distaccel-backup）"
 else
   echo "後台沒有正常啟動，請看：journalctl -u distaccel -n 50" >&2
   exit 1

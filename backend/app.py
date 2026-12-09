@@ -8,6 +8,7 @@
   python app.py init --entry 34.80.195.75      建立／升級資料庫
   python app.py set-admin-password             設定管理員密碼
   python app.py new-agent-token                產生 DMIT 同步用 token
+  python app.py backup                         備份資料庫＋加密金鑰
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, Form, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from jinja2 import DictLoader, Environment, select_autoescape
 
 try:
@@ -66,7 +67,19 @@ DEFAULT_SETTINGS = {
     "logo_url": "",
     "mail_from": "",
     "cf_account_id": "",
+    "restrict_dest": "1",
+    "tcp_allow_domains": (
+        "steampowered.com steamcommunity.com steamserver.net steamcontent.com steamstatic.com "
+        "steamchina.com steam-chat.com steamusercontent.com valvesoftware.com "
+        "5eplay.com 5ewin.com wanmei.com pwesports.cn perfectworld.com.cn csgo.com.cn"
+    ),
 }
+
+AGENT_CLASH_ADDR = "127.0.0.1:9090"   # DMIT 上 sing-box 的本機統計介面（只聽 127.0.0.1）
+GEOIP_CN_PATH = "/etc/sing-box/geoip-cn.srs"
+USAGE_MAX_DELTA = 50 * (1 << 30)      # 伺服器單次回報上限
+ANOMALY_BYTES = 512 * 1024            # 沒開 App 卻有這麼多流量 → 異常
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
 
 
 # ================================================================ 資料庫
@@ -126,6 +139,21 @@ CREATE TABLE IF NOT EXISTS ip_log (
   seen_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_iplog_user ON ip_log (user_id, seen_at);
+CREATE TABLE IF NOT EXISTS server_daily (
+  user_id INTEGER NOT NULL,
+  day TEXT NOT NULL,
+  up_bytes INTEGER NOT NULL DEFAULT 0,
+  down_bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, day)
+);
+CREATE TABLE IF NOT EXISTS alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts (user_id, at);
 """
 
 USER_COLUMNS = {
@@ -134,6 +162,7 @@ USER_COLUMNS = {
     "last_seen": "TEXT",
     "last_ip": "TEXT",
     "last_country": "TEXT",
+    "last_server_seen": "TEXT",
 }
 
 
@@ -496,10 +525,62 @@ rules:
 """
 
 
+def parse_domains(text: str) -> list[str]:
+    items = []
+    for d in re.split(r"[\s,]+", text.lower()):
+        d = d.strip().lstrip("*").lstrip(".")
+        if not d:
+            continue
+        if not DOMAIN_RE.match(d):
+            raise ValueError(f"網域格式不對：{d}")
+        if d not in items:
+            items.append(d)
+    return items
+
+
+def user_tag(user_id: int) -> str:
+    return f"u-{user_id}"
+
+
+def clash_secret(conn: sqlite3.Connection) -> str:
+    sec = get_setting(conn, "clash_secret")
+    if not sec:
+        sec = secrets.token_urlsafe(24)
+        set_setting(conn, "clash_secret", sec)
+    return sec
+
+
 def build_singbox_config(conn: sqlite3.Connection) -> dict:
-    users = conn.execute("SELECT username, ss_key FROM users WHERE enabled = 1 ORDER BY id").fetchall()
+    """DMIT 上 sing-box 的完整設定。
+
+    - 每個使用者一個專屬的 direct 出口（u-<id>），伺服器端就能分辨流量是誰的
+    - 限制目的地（可在設定關閉）：擋內網；UDP 全放行（遊戲、語音）；
+      TCP 只放行白名單網域與中國大陸 IP，避免金鑰外流被當一般翻牆代理
+    """
+    users = conn.execute("SELECT id, username, ss_key FROM users WHERE enabled = 1 ORDER BY id").fetchall()
+    restrict = get_setting(conn, "restrict_dest") == "1"
+    try:
+        domains = parse_domains(get_setting(conn, "tcp_allow_domains"))
+    except ValueError:
+        domains = []
+
+    rules: list[dict] = [
+        {"action": "resolve", "server": "local", "strategy": "prefer_ipv4"},
+        {"ip_is_private": True, "action": "reject"},
+    ]
+    route: dict = {"final": "direct", "default_domain_resolver": "local"}
+    if restrict:
+        tcp_block: list[dict] = [{"network": "tcp"}, {"rule_set": "geoip-cn", "invert": True}]
+        if domains:
+            tcp_block.append({"domain_suffix": domains, "invert": True})
+        rules.append({"type": "logical", "mode": "and", "rules": tcp_block, "action": "reject"})
+        route["rule_set"] = [{"type": "local", "tag": "geoip-cn", "format": "binary", "path": GEOIP_CN_PATH}]
+    rules += [{"auth_user": [u["username"]], "action": "route", "outbound": user_tag(u["id"])} for u in users]
+    route["rules"] = rules
+
     return {
         "log": {"level": "warn"},
+        "dns": {"servers": [{"type": "local", "tag": "local"}]},
         "inbounds": [
             {
                 "type": "shadowsocks",
@@ -511,8 +592,77 @@ def build_singbox_config(conn: sqlite3.Connection) -> dict:
                 "users": [{"name": u["username"], "password": u["ss_key"]} for u in users],
             }
         ],
-        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "outbounds": [{"type": "direct", "tag": "direct"}]
+        + [{"type": "direct", "tag": user_tag(u["id"])} for u in users],
+        "route": route,
+        "experimental": {
+            "clash_api": {"external_controller": AGENT_CLASH_ADDR, "secret": clash_secret(conn)},
+        },
     }
+
+
+# ================================================================ 備份
+
+BACKUP_DIR = os.environ.get("DISTACCEL_BACKUP_DIR", os.path.join(DATA_DIR, "backups"))
+BACKUP_KEEP_DAYS = 14
+
+
+def snapshot_db(dest: str) -> None:
+    """用 SQLite 線上備份 API 拷一份一致的快照（服務運作中也安全）。"""
+    src = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        out = sqlite3.connect(dest)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+    finally:
+        src.close()
+
+
+def list_backups() -> list[str]:
+    if not os.path.isdir(BACKUP_DIR):
+        return []
+    files = [os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR)
+             if f.startswith("distaccel-") and f.endswith(".zip")]
+    return sorted(files, key=os.path.getmtime)
+
+
+def backup_zip_bytes() -> bytes:
+    import io
+    import tempfile
+    import zipfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        snap = os.path.join(tmp, "distaccel.db")
+        snapshot_db(snap)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(snap, "distaccel.db")
+            if os.path.exists(KEY_PATH):
+                z.write(KEY_PATH, "secret.key")
+        return buf.getvalue()
+
+
+def run_backup() -> str:
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    stamp = now().astimezone(TZ).strftime('%Y%m%d-%H%M%S')
+    for i in range(100):
+        name = os.path.join(BACKUP_DIR, f"distaccel-{stamp}{'-' + str(i) if i else ''}.zip")
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise RuntimeError("無法建立備份檔")
+    with os.fdopen(fd, "wb") as f:
+        f.write(backup_zip_bytes())
+    cutoff = time.time() - BACKUP_KEEP_DAYS * 86400
+    for old in list_backups():
+        if os.path.getmtime(old) < cutoff:
+            os.remove(old)
+    return name
 
 
 # ================================================================ Email（Cloudflare Email Service）
@@ -609,6 +759,12 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if "content-security-policy" not in response.headers:
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 
@@ -685,7 +841,28 @@ def api_config(authorization: str | None = Header(default=None)):
         }
 
 
-MAX_DELTA = 20 * (1 << 30)  # 單次回報上限，避免異常數字
+MAX_DELTA = 2 * (1 << 30)       # 單次心跳流量上限（10 秒內不可能超過）
+MAX_BPS = 10e9                  # 即時速率上限
+HB_MIN_INTERVAL = 4.0           # 同一個連線兩次心跳至少間隔幾秒
+NEW_SESSIONS_PER_HOUR = 30      # 每人每小時最多開幾次新連線
+HB_LAST: dict[tuple[int, str], float] = {}
+HB_LOCK = threading.Lock()
+
+
+def heartbeat_too_fast(uid: int, sid: str, connected: bool) -> bool:
+    """連線中的心跳太密就拒絕（流量會留在 App 那邊下次一起送）；斷線通知一律接受。"""
+    t = time.time()
+    with HB_LOCK:
+        if len(HB_LAST) > 5000:  # 清掉很久沒動的
+            for k in [k for k, v in HB_LAST.items() if t - v > 600]:
+                HB_LAST.pop(k, None)
+        last = HB_LAST.get((uid, sid))
+        if connected and last is not None and t - last < HB_MIN_INTERVAL:
+            return True
+        HB_LAST[(uid, sid)] = t
+        if not connected:
+            HB_LAST.pop((uid, sid), None)
+        return False
 
 
 @app.post("/api/heartbeat")
@@ -696,8 +873,8 @@ async def api_heartbeat(request: Request, authorization: str | None = Header(def
         connected = body.get("state") != "disconnected"
         up = max(0, min(int(body.get("up", 0)), MAX_DELTA))
         down = max(0, min(int(body.get("down", 0)), MAX_DELTA))
-        up_bps = max(0.0, float(body.get("up_bps", 0)))
-        down_bps = max(0.0, float(body.get("down_bps", 0)))
+        up_bps = max(0.0, min(float(body.get("up_bps", 0)), MAX_BPS))
+        down_bps = max(0.0, min(float(body.get("down_bps", 0)), MAX_BPS))
         version = str(body.get("version", ""))[:32]
     except Exception:
         raise HTTPException(400, "格式錯誤")
@@ -709,10 +886,20 @@ async def api_heartbeat(request: Request, authorization: str | None = Header(def
     with db() as conn:
         user = app_user_from_auth(conn, authorization)
         uid = user["id"]
+        if heartbeat_too_fast(uid, sid, connected):
+            raise HTTPException(429, "心跳太頻繁")
         row = conn.execute(
             "SELECT id FROM usage_sessions WHERE user_id = ? AND client_session = ?", (uid, sid)
         ).fetchone()
         if row is None:
+            recent = conn.execute(
+                "SELECT COUNT(*) FROM usage_sessions WHERE user_id = ? AND started_at > ?",
+                (uid, iso(now() - timedelta(hours=1))),
+            ).fetchone()[0]
+            if recent >= NEW_SESSIONS_PER_HOUR:
+                with HB_LOCK:
+                    HB_LAST.pop((uid, sid), None)
+                raise HTTPException(429, "連線次數太多，請稍後再試")
             record_ip(conn, user, ip, "連線")
             conn.execute(
                 "INSERT INTO usage_sessions (user_id, client_session, started_at, last_seen, ip, country, app_version) "
@@ -756,17 +943,76 @@ def api_logout(authorization: str | None = Header(default=None)):
 
 # ---------------------------------------------------------------- DMIT 同步程式
 
+def require_agent(conn: sqlite3.Connection, authorization: str | None) -> None:
+    stored = get_setting(conn, "agent_token_hash")
+    if (
+        not stored or not authorization or not authorization.startswith("Bearer ")
+        or not hmac.compare_digest(token_hash(authorization[7:].strip()), stored)
+    ):
+        raise HTTPException(401, "unauthorized")
+
+
 @app.get("/internal/singbox")
 def internal_singbox(authorization: str | None = Header(default=None)):
     with db() as conn:
-        stored = get_setting(conn, "agent_token_hash")
-        if (
-            not stored or not authorization or not authorization.startswith("Bearer ")
-            or not hmac.compare_digest(token_hash(authorization[7:].strip()), stored)
-        ):
-            raise HTTPException(401, "unauthorized")
+        require_agent(conn, authorization)
         set_setting(conn, "agent_last_seen", iso(now()))
         return JSONResponse(build_singbox_config(conn))
+
+
+@app.post("/internal/usage")
+async def internal_usage(request: Request, authorization: str | None = Header(default=None)):
+    """DMIT 上的統計程式回報「伺服器實際量到」的每人流量（這才是準的，App 回報的只當參考）。
+
+    body: {"users": {"u-3": {"up": 123, "down": 456}, ...}}
+    """
+    try:
+        body = await request.json()
+        raw = body.get("users") or {}
+        if not isinstance(raw, dict) or len(raw) > 1000:
+            raise ValueError
+        deltas: dict[int, tuple[int, int]] = {}
+        for tag, v in raw.items():
+            m = re.fullmatch(r"u-(\d{1,9})", str(tag))
+            if not m or not isinstance(v, dict):
+                continue
+            up = max(0, min(int(v.get("up", 0)), USAGE_MAX_DELTA))
+            down = max(0, min(int(v.get("down", 0)), USAGE_MAX_DELTA))
+            if up or down:
+                deltas[int(m.group(1))] = (up, down)
+    except Exception:
+        raise HTTPException(400, "格式錯誤")
+
+    ts = iso(now())
+    live = live_snapshot()
+    with db() as conn:
+        require_agent(conn, authorization)
+        set_setting(conn, "agent_usage_seen", ts)
+        known = {r["id"]: r for r in conn.execute("SELECT id, last_seen FROM users")}
+        for uid, (up, down) in deltas.items():
+            if uid not in known:
+                continue
+            conn.execute(
+                "INSERT INTO server_daily (user_id, day, up_bytes, down_bytes) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id, day) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes, "
+                "down_bytes = down_bytes + excluded.down_bytes",
+                (uid, today_local(), up, down),
+            )
+            conn.execute("UPDATE users SET last_server_seen = ? WHERE id = ?", (ts, uid))
+            # 金鑰在沒開 App 的情況下被用 → 很可能是金鑰外流
+            last_hb = known[uid]["last_seen"]
+            app_recent = last_hb and parse_iso(last_hb) > now() - timedelta(seconds=90)
+            if up + down >= ANOMALY_BYTES and not live.get(uid, {}).get("online") and not app_recent:
+                dup = conn.execute(
+                    "SELECT 1 FROM alerts WHERE user_id = ? AND kind = 'no_app' AND at > ?",
+                    (uid, iso(now() - timedelta(hours=1))),
+                ).fetchone()
+                if not dup:
+                    conn.execute(
+                        "INSERT INTO alerts (user_id, kind, detail, at) VALUES (?, 'no_app', ?, ?)",
+                        (uid, f"App 沒有連線，伺服器卻量到 {fmt_bytes(up + down)} 流量（金鑰可能外流）", ts),
+                    )
+    return {"ok": True}
 
 
 # ================================================================ 管理後台：樣板
@@ -858,12 +1104,18 @@ label.f{display:block;margin:12px 0 5px;color:var(--muted);font-size:12.5px}
 {% block body %}{% endblock %}
 {% if logged_in %}<div class="foot">IP 地理位置資料來源：<a href="https://db-ip.com" target="_blank" rel="noopener">DB-IP</a>（CC BY 4.0）</div>{% endif %}
 </main>
-<script>
-function togglePw(btn){const c=btn.parentElement.querySelector('code');const s=c.dataset.pw;if(!s)return;
- if(c.dataset.shown){c.textContent='••••••••••';delete c.dataset.shown;btn.textContent='顯示'}else{c.textContent=s;c.dataset.shown=1;btn.textContent='隱藏'}}
-function copyPw(btn){const c=btn.parentElement.querySelector('code');if(!c.dataset.pw)return;
- navigator.clipboard.writeText(c.dataset.pw).then(()=>{const t=btn.textContent;btn.textContent='已複製';setTimeout(()=>btn.textContent=t,1200)})}
+<script nonce="{{ nonce }}">
 function fmtRate(b){if(b>=1e9)return(b/1e9).toFixed(2)+' Gbps';if(b>=1e6)return(b/1e6).toFixed(2)+' Mbps';return(b/1e3).toFixed(1)+' Kbps'}
+document.addEventListener('click',function(e){
+ const btn=e.target.closest('[data-act]');
+ if(btn){const c=btn.parentElement.querySelector('code');if(!c||!c.dataset.pw)return;
+  if(btn.dataset.act==='toggle-pw'){if(c.dataset.shown){c.textContent='••••••••••';delete c.dataset.shown;btn.textContent='顯示'}else{c.textContent=c.dataset.pw;c.dataset.shown=1;btn.textContent='隱藏'}}
+  else if(btn.dataset.act==='copy-pw'){navigator.clipboard.writeText(c.dataset.pw).then(function(){const t=btn.textContent;btn.textContent='已複製';setTimeout(function(){btn.textContent=t},1200)})}
+  return}
+ const row=e.target.closest('tr[data-href]');
+ if(row&&!e.target.closest('button,a,input'))location.href=row.dataset.href;
+});
+document.addEventListener('submit',function(e){const m=e.target.dataset.confirm;if(m&&!confirm(m))e.preventDefault()});
 </script>
 {% block script %}{% endblock %}
 </body></html>"""
@@ -880,7 +1132,7 @@ TEMPLATES["dashboard.html"] = """{% extends "base.html" %}{% block body %}
 <div class="grid g4" style="margin-bottom:16px">
  <div class="card stat"><div class="k">使用者</div><div class="v">{{ users|length }}</div><div class="s">啟用 {{ enabled_count }} 人</div></div>
  <div class="card stat"><div class="k">目前在線</div><div class="v live" id="onlineCount">{{ online_count }}</div><div class="s" id="liveTotal">↓ {{ live_down }} ・ ↑ {{ live_up }}</div></div>
- <div class="card stat"><div class="k">今日流量</div><div class="v">{{ today_total }}</div><div class="s">台灣時間 {{ today }}</div></div>
+ <div class="card stat"><div class="k">今日流量</div><div class="v">{{ today_total }}</div><div class="s">伺服器實測・台灣時間 {{ today }}</div></div>
  <div class="card stat"><div class="k">本月流量</div><div class="v">{{ month_total }}</div><div class="s">{{ month }}</div></div>
 </div>
 
@@ -898,25 +1150,25 @@ TEMPLATES["dashboard.html"] = """{% extends "base.html" %}{% block body %}
 
 <div class="card" style="padding:6px 8px">
 <table>
-<tr><th></th><th>帳號</th><th>密碼</th><th>即時 ↓ / ↑</th><th>今日</th><th>累計</th><th>最後使用</th><th>最後 IP</th><th></th></tr>
+<tr><th></th><th>帳號</th><th>密碼</th><th>即時 ↓ / ↑</th><th title="DMIT 伺服器實測">今日</th><th title="DMIT 伺服器實測">累計</th><th>最後使用</th><th>最後 IP</th><th></th></tr>
 {% for u in users %}
-<tr class="row" onclick="if(!event.target.closest('button,a'))location.href='/admin/users/{{ u.id }}'">
+<tr class="row" data-href="/admin/users/{{ u.id }}">
 <td style="width:28px"><span class="dot {{ 'on' if u.online }}" data-dot="{{ u.id }}" title="{{ '使用中' if u.online else '未連線' }}"></span></td>
 <td><a href="/admin/users/{{ u.id }}"><b>{{ u.username }}</b></a>
  {% if not u.enabled %}<span class="tag off">停用</span>{% endif %}
  <div class="dim" style="font-size:12px">{{ u.email or u.note or '—' }}</div></td>
-<td>{% if u.password %}<span class="pw"><code data-pw="{{ u.password }}">••••••••••</code><button class="ib" onclick="togglePw(this)">顯示</button><button class="ib" onclick="copyPw(this)">複製</button></span>
+<td>{% if u.password %}<span class="pw"><code data-pw="{{ u.password }}">••••••••••</code><button type="button" class="ib" data-act="toggle-pw">顯示</button><button type="button" class="ib" data-act="copy-pw">複製</button></span>
  {% else %}<span class="dim" style="font-size:12px">需重設才能顯示</span>{% endif %}</td>
 <td class="num mono" data-rate="{{ u.id }}">{{ u.rate }}</td>
 <td class="num">{{ u.today }}</td>
 <td class="num">{{ u.total }}</td>
 <td class="num muted">{{ u.last_seen }}</td>
 <td class="num"><span class="mono">{{ u.last_ip or '—' }}</span><div class="dim" style="font-size:12px">{{ u.country }}</div></td>
-<td>{% if u.ip_alert %}<span class="alert" title="最近 7 天 IP 有變動">!</span>{% endif %}</td>
+<td>{% if u.key_alert %}<span class="alert" title="最近 7 天：沒開 App 卻有流量（金鑰可能外流）">!!</span>{% elif u.ip_alert %}<span class="alert" title="最近 7 天 IP 有變動">!</span>{% endif %}</td>
 </tr>{% else %}<tr><td colspan="9" class="muted" style="padding:20px">還沒有使用者</td></tr>{% endfor %}
 </table></div>
 {% endblock %}
-{% block script %}<script>
+{% block script %}<script nonce="{{ nonce }}">
 async function poll(){try{const r=await fetch('/admin/api/live',{credentials:'same-origin'});if(!r.ok)return;const d=await r.json();
  let on=0,up=0,down=0;for(const [id,s] of Object.entries(d.users)){const dot=document.querySelector('[data-dot="'+id+'"]');
  if(dot){dot.classList.toggle('on',s.online);dot.title=s.online?'使用中':'未連線'}
@@ -935,7 +1187,7 @@ TEMPLATES["user.html"] = """{% extends "base.html" %}{% block body %}
 <div class="grid g4" style="margin-bottom:16px">
  <div class="card stat"><div class="k">即時流量</div><div class="v mono rate" id="rate">{{ rate }}</div><div class="s" id="state">{{ '使用中' if online else '未連線' }}</div></div>
  <div class="card stat"><div class="k">今日</div><div class="v">{{ today }}</div></div>
- <div class="card stat"><div class="k">近 30 天</div><div class="v">{{ month30 }}</div></div>
+ <div class="card stat"><div class="k">近 30 天（伺服器實測）</div><div class="v">{{ month30 }}</div><div class="s">App 回報 {{ app_month30 }}</div></div>
  <div class="card stat"><div class="k">累計</div><div class="v">{{ total }}</div></div>
 </div>
 
@@ -943,10 +1195,11 @@ TEMPLATES["user.html"] = """{% extends "base.html" %}{% block body %}
 <div class="card"><h2>帳號資訊</h2>
 <div class="kv">
  <div class="k">帳號</div><div><b>{{ u.username }}</b></div>
- <div class="k">密碼</div><div>{% if password %}<span class="pw"><code data-pw="{{ password }}">••••••••••</code><button class="ib" onclick="togglePw(this)">顯示</button><button class="ib" onclick="copyPw(this)">複製</button></span>{% else %}<span class="dim">舊帳號無法顯示，請重設密碼</span>{% endif %}</div>
+ <div class="k">密碼</div><div>{% if password %}<span class="pw"><code data-pw="{{ password }}">••••••••••</code><button type="button" class="ib" data-act="toggle-pw">顯示</button><button type="button" class="ib" data-act="copy-pw">複製</button></span>{% else %}<span class="dim">舊帳號無法顯示，請重設密碼</span>{% endif %}</div>
  <div class="k">Email</div><div>{{ u.email or '—' }}</div>
  <div class="k">備註</div><div>{{ u.note or '—' }}</div>
  <div class="k">最後使用</div><div>{{ last_seen }}</div>
+ <div class="k">伺服器最後流量</div><div>{{ server_seen }}</div>
  <div class="k">最後登入</div><div>{{ last_login }}</div>
  <div class="k">最後 IP</div><div><span class="mono">{{ u.last_ip or '—' }}</span> <span class="muted">{{ country }}</span></div>
  <div class="k">建立時間</div><div>{{ created }}</div>
@@ -958,7 +1211,7 @@ TEMPLATES["user.html"] = """{% extends "base.html" %}{% block body %}
 </form>
 </div>
 
-<div class="card"><h2>近 30 天每日流量</h2>
+<div class="card"><h2>近 30 天每日流量（伺服器實測）</h2>
 <div class="bars" style="margin-bottom:22px">
 {% for d in days %}<div class="b" title="{{ d.label }}：{{ d.text }}"><span style="height:{{ d.pct }}%"></span>{% if loop.index0 % 5 == 0 %}<em>{{ d.short }}</em>{% endif %}</div>{% endfor %}
 </div>
@@ -968,14 +1221,19 @@ TEMPLATES["user.html"] = """{% extends "base.html" %}{% block body %}
  <form method="post" action="/admin/users/{{ u.id }}/reset-password"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn ghost">重設密碼</button></form>
  <form method="post" action="/admin/users/{{ u.id }}/reset-password"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="send_email" value="1"><button class="btn ghost" {{ '' if (u.email and email_ready) else 'disabled' }}>重設並寄信</button></form>
  <form method="post" action="/admin/users/{{ u.id }}/toggle"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn ghost">{{ '停用' if u.enabled else '啟用' }}</button></form>
- <form method="post" action="/admin/users/{{ u.id }}/rotate-key" onsubmit="return confirm('更換金鑰後 {{ u.username }} 目前的連線會中斷，要重新按連線。確定？')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn ghost">更換金鑰</button></form>
- <form method="post" action="/admin/users/{{ u.id }}/delete" onsubmit="return confirm('確定刪除 {{ u.username }}？所有流量紀錄也會一起刪除。')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn danger">刪除</button></form>
+ <form method="post" action="/admin/users/{{ u.id }}/rotate-key" data-confirm="更換金鑰後 {{ u.username }} 目前的連線會中斷，要重新按連線。確定？"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn ghost">更換金鑰</button></form>
+ <form method="post" action="/admin/users/{{ u.id }}/delete" data-confirm="確定刪除 {{ u.username }}？所有流量紀錄也會一起刪除。"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn danger">刪除</button></form>
 </div>
 <p class="dim" style="font-size:12.5px;margin-bottom:0">停用、刪除、更換金鑰約 1 分鐘內同步到香港伺服器。</p>
 </div></div>
 
+{% if alerts %}<div class="card" style="margin-bottom:16px;border-color:rgba(240,85,75,.5)"><h2 style="color:var(--red)">異常紀錄</h2>
+<table><tr><th>時間</th><th>內容</th></tr>
+{% for a in alerts %}<tr><td class="num">{{ a.time }}</td><td>{{ a.detail }}</td></tr>{% endfor %}</table>
+<p class="dim" style="font-size:12.5px;margin-bottom:0">如果不是他本人，建議按「更換金鑰」並重設密碼。</p></div>{% endif %}
+
 <div class="grid g2">
-<div class="card" style="padding:16px 8px 8px"><h2 style="padding:0 10px">連線紀錄（最近 50 次）</h2>
+<div class="card" style="padding:16px 8px 8px"><h2 style="padding:0 10px">連線紀錄（最近 50 次，App 回報）</h2>
 <table><tr><th>開始</th><th>時長</th><th>IP</th><th>↓ 下載</th><th>↑ 上傳</th></tr>
 {% for s in sessions %}<tr><td class="num">{{ s.start }}{% if s.active %} <span class="tag ok">進行中</span>{% endif %}</td><td class="num muted">{{ s.duration }}</td>
 <td><span class="mono">{{ s.ip }}</span> <span class="dim">{{ s.flag }}</span></td><td class="num">{{ s.down }}</td><td class="num">{{ s.up }}</td></tr>
@@ -989,7 +1247,7 @@ TEMPLATES["user.html"] = """{% extends "base.html" %}{% block body %}
 {% else %}<tr><td colspan="5" class="muted">還沒有紀錄</td></tr>{% endfor %}</table></div>
 </div>
 {% endblock %}
-{% block script %}<script>
+{% block script %}<script nonce="{{ nonce }}">
 async function poll(){try{const r=await fetch('/admin/api/live',{credentials:'same-origin'});if(!r.ok)return;const d=await r.json();
  const s=d.users['{{ u.id }}']||{online:false};document.getElementById('dot').classList.toggle('on',s.online);
  document.getElementById('state').textContent=s.online?'使用中':'未連線';
@@ -1025,7 +1283,7 @@ TEMPLATES["settings.html"] = """{% extends "base.html" %}{% block body %}
 <label class="f">要加速的程式（空白或換行分隔，需與工作管理員完全一致）</label>
 <textarea name="processes">{{ s.processes }}</textarea>
 <p class="dim" style="font-size:12.5px">只有這些程式走香港節點；朋友下次按「開始加速」就會套用。</p>
-<p class="muted" style="font-size:13px">DMIT 最後一次同步：{{ agent_last_seen }}</p>
+<p class="muted" style="font-size:13px;margin-bottom:0">DMIT 最後一次同步設定：{{ agent_last_seen }}<br>DMIT 最後一次回報流量：{{ agent_usage_seen }}</p>
 </div>
 <div class="card"><h2>Email（Cloudflare Email Service）</h2>
 <label class="f">Cloudflare Account ID</label><input name="cf_account_id" value="{{ s.cf_account_id }}" style="width:100%">
@@ -1035,6 +1293,13 @@ TEMPLATES["settings.html"] = """{% extends "base.html" %}{% block body %}
 <label class="f">App 下載連結（信裡的「下載」按鈕）</label><input name="download_url" value="{{ s.download_url }}" placeholder="https://github.com/.../releases/latest" style="width:100%">
 <label class="f">Logo 圖片網址（選填，信件頂部顯示）</label><input name="logo_url" value="{{ s.logo_url }}" placeholder="https://dist.gg/Dist.png" style="width:100%">
 </div></div>
+<div class="card" style="margin-top:14px"><h2>伺服器目的地限制（防止金鑰外流被當翻牆代理）</h2>
+<label class="muted" style="display:flex;align-items:center;gap:8px"><input type="checkbox" name="restrict_dest" value="1" {{ 'checked' if s.restrict_dest == '1' }}> 啟用限制（建議開著）</label>
+<p class="dim" style="font-size:12.5px">開啟時：一律擋內網位址；UDP（遊戲、語音）全部放行；TCP 只放行下方網域與中國大陸 IP。<br>
+如果 5E／完美某個功能突然不能用，先把這裡關掉確認是不是限制造成的，再把缺的網域加進來。約 1 分鐘同步到香港。</p>
+<label class="f">TCP 允許的網域（自動包含子網域；空白或換行分隔）</label>
+<textarea name="tcp_allow_domains" style="min-height:110px">{{ s.tcp_allow_domains }}</textarea>
+</div>
 <p><button class="btn">儲存設定</button></p>
 </form>
 
@@ -1044,6 +1309,14 @@ TEMPLATES["settings.html"] = """{% extends "base.html" %}{% block body %}
 <input name="to" type="email" placeholder="你的信箱" required style="width:260px">
 <button class="btn ghost" {{ '' if email_ready else 'disabled' }}>寄出範例帳號信</button></form>
 <p class="dim" style="font-size:12.5px;margin-bottom:0">會用範例帳號「demo」寄一封開通信，讓你確認版面和寄送是否正常。</p></div>
+
+<div class="card" style="margin-top:14px"><h2>備份</h2>
+<p class="muted" style="font-size:13px;margin-top:0">伺服器每天自動備份一次（保留 {{ backup_days }} 天）。最近一次：{{ last_backup }}</p>
+<form method="post" action="/admin/backup" class="row-f">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input name="password" type="password" placeholder="再輸入一次管理員密碼" required style="width:240px" autocomplete="current-password">
+<button class="btn ghost">下載備份（資料庫＋加密金鑰）</button></form>
+<p class="dim" style="font-size:12.5px;margin-bottom:0">備份裡有所有人的密碼與金鑰，請存在安全的地方（例如加密磁碟或 Vaultwarden 附件）。還原：把 zip 裡兩個檔案放回 /var/lib/distaccel/ 後重啟服務。</p></div>
 {% endblock %}"""
 
 # ---------------------------------------------------------------- Email 樣板
@@ -1145,7 +1418,13 @@ jinja = Environment(loader=DictLoader(TEMPLATES), autoescape=select_autoescape([
 
 
 def render(name: str, **ctx) -> HTMLResponse:
-    return HTMLResponse(jinja.get_template(name).render(**ctx))
+    nonce = secrets.token_urlsafe(16)
+    resp = HTMLResponse(jinja.get_template(name).render(nonce=nonce, **ctx))
+    resp.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    )
+    return resp
 
 
 # ================================================================ 管理後台：工具
@@ -1255,14 +1534,17 @@ def admin_dashboard(request: Request):
         month = today[:7]
         week_ago = iso(now() - timedelta(days=7))
 
+        # 流量以 DMIT 伺服器實測為準（server_daily）
         totals = {r["user_id"]: r["t"] for r in conn.execute(
-            "SELECT user_id, SUM(up_bytes + down_bytes) AS t FROM daily_usage GROUP BY user_id")}
+            "SELECT user_id, SUM(up_bytes + down_bytes) AS t FROM server_daily GROUP BY user_id")}
         todays = {r["user_id"]: r["t"] for r in conn.execute(
-            "SELECT user_id, up_bytes + down_bytes AS t FROM daily_usage WHERE day = ?", (today,))}
+            "SELECT user_id, up_bytes + down_bytes AS t FROM server_daily WHERE day = ?", (today,))}
         alerts = {r["user_id"] for r in conn.execute(
             "SELECT DISTINCT user_id FROM ip_log WHERE changed = 1 AND seen_at > ?", (week_ago,))}
+        key_alerts = {r["user_id"] for r in conn.execute(
+            "SELECT DISTINCT user_id FROM alerts WHERE at > ?", (week_ago,))}
         month_total = conn.execute(
-            "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM daily_usage WHERE day LIKE ?", (month + "%",)
+            "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM server_daily WHERE day LIKE ?", (month + "%",)
         ).fetchone()[0]
 
         users = []
@@ -1276,7 +1558,7 @@ def admin_dashboard(request: Request):
                 "today": fmt_bytes(todays.get(r["id"])), "total": fmt_bytes(totals.get(r["id"])),
                 "last_seen": ago(r["last_seen"]), "last_ip": r["last_ip"],
                 "country": country_label(r["last_country"]) if r["last_ip"] else "",
-                "ip_alert": r["id"] in alerts,
+                "ip_alert": r["id"] in alerts, "key_alert": r["id"] in key_alerts,
             })
         online = [v for v in live.values() if v["online"]]
         return render(
@@ -1297,7 +1579,10 @@ def admin_user_detail(request: Request, user_id: int):
         today_dt = now().astimezone(TZ).date()
         start = (today_dt - timedelta(days=29)).isoformat()
         usage = {r["day"]: r["t"] for r in conn.execute(
-            "SELECT day, up_bytes + down_bytes AS t FROM daily_usage WHERE user_id = ? AND day >= ?", (user_id, start))}
+            "SELECT day, up_bytes + down_bytes AS t FROM server_daily WHERE user_id = ? AND day >= ?", (user_id, start))}
+        app_month30 = conn.execute(
+            "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM daily_usage WHERE user_id = ? AND day >= ?",
+            (user_id, start)).fetchone()[0]
         peak = max(usage.values(), default=0) or 1
         days = []
         for i in range(29, -1, -1):
@@ -1306,7 +1591,9 @@ def admin_user_detail(request: Request, user_id: int):
             days.append({"label": d.isoformat(), "short": d.strftime("%m/%d"), "text": fmt_bytes(v),
                          "pct": round(v / peak * 100, 1)})
         total = conn.execute(
-            "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM daily_usage WHERE user_id = ?", (user_id,)).fetchone()[0]
+            "SELECT COALESCE(SUM(up_bytes + down_bytes), 0) FROM server_daily WHERE user_id = ?", (user_id,)).fetchone()[0]
+        alert_rows = [{"time": local_time(a["at"], "%m-%d %H:%M"), "detail": a["detail"]} for a in conn.execute(
+            "SELECT * FROM alerts WHERE user_id = ? ORDER BY at DESC LIMIT 20", (user_id,))]
 
         cutoff = iso(now() - timedelta(seconds=ONLINE_TIMEOUT_SEC))
         sessions = [{
@@ -1330,7 +1617,9 @@ def admin_user_detail(request: Request, user_id: int):
             online=lv["online"],
             rate=f"↓ {fmt_rate(lv['down_bps'])} / ↑ {fmt_rate(lv['up_bps'])}" if lv["online"] else "—",
             today=fmt_bytes(usage.get(today_dt.isoformat(), 0)), month30=fmt_bytes(sum(usage.values())),
-            total=fmt_bytes(total), days=days, sessions=sessions, iplog=iplog,
+            total=fmt_bytes(total), days=days, sessions=sessions, iplog=iplog, alerts=alert_rows,
+            app_month30=fmt_bytes(app_month30),
+            server_seen=f"{local_time(u['last_server_seen'])}（{ago(u['last_server_seen'])}）" if u["last_server_seen"] else "—",
             last_seen=f"{local_time(u['last_seen'])}（{ago(u['last_seen'])}）" if u["last_seen"] else "從未使用",
             last_login=local_time(u["last_login"]), created=local_time(u["created_at"]),
             country=country_label(u["last_country"]) if u["last_ip"] else "",
@@ -1437,7 +1726,7 @@ def admin_delete(request: Request, user_id: int, csrf: str = Form("")):
     with db() as conn:
         sess = require_admin(conn, request, csrf)
         u = get_user_or_404(conn, user_id)
-        for table in ("sessions", "usage_sessions", "daily_usage", "ip_log"):
+        for table in ("sessions", "usage_sessions", "daily_usage", "server_daily", "ip_log", "alerts"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
         set_flash(conn, sess, f"已刪除 <b>{esc(u['username'])}</b>")
@@ -1474,8 +1763,17 @@ def admin_settings_page(request: Request):
         s = {k: get_setting(conn, k) for k in DEFAULT_SETTINGS}
         s["processes"] = "\n".join(parse_processes(s["processes"]))
         s["token_set"] = bool(decrypt(get_setting(conn, "cf_api_token_enc")))
+        try:
+            s["tcp_allow_domains"] = "\n".join(parse_domains(s["tcp_allow_domains"]))
+        except ValueError:
+            pass
+        usage_seen = get_setting(conn, "agent_usage_seen")
+        backups = list_backups()
         return render("settings.html", **base_ctx(conn, sess, "settings"), s=s,
-                      agent_last_seen=f"{local_time(last)}（{ago(last)}）" if last else "還沒有同步過")
+                      agent_last_seen=f"{local_time(last)}（{ago(last)}）" if last else "還沒有同步過",
+                      agent_usage_seen=f"{local_time(usage_seen)}（{ago(usage_seen)}）" if usage_seen else "還沒有回報過（DMIT 需要更新同步程式）",
+                      backup_days=BACKUP_KEEP_DAYS,
+                      last_backup=local_time(iso(datetime.fromtimestamp(os.path.getmtime(backups[-1]), timezone.utc))) if backups else "還沒有")
 
 
 @app.post("/admin/settings")
@@ -1483,6 +1781,7 @@ def admin_settings_save(
     request: Request, csrf: str = Form(""), entry_addr: str = Form(""), port: str = Form(""),
     processes: str = Form(""), cf_account_id: str = Form(""), cf_api_token: str = Form(""),
     mail_from: str = Form(""), download_url: str = Form(""), logo_url: str = Form(""),
+    restrict_dest: str = Form(""), tcp_allow_domains: str = Form(""),
 ):
     with db() as conn:
         sess = require_admin(conn, request, csrf)
@@ -1510,6 +1809,10 @@ def admin_settings_save(
                 return fail("連結必須以 https:// 開頭")
         if cf_account_id and not re.match(r"^[A-Za-z0-9]{16,64}$", cf_account_id):
             return fail("Cloudflare Account ID 格式不對")
+        try:
+            dlist = parse_domains(tcp_allow_domains)
+        except ValueError as e:
+            return fail(str(e))
 
         set_setting(conn, "entry_addr", entry_addr)
         set_setting(conn, "port", port)
@@ -1518,6 +1821,8 @@ def admin_settings_save(
         set_setting(conn, "mail_from", mail_from)
         set_setting(conn, "download_url", download_url)
         set_setting(conn, "logo_url", logo_url)
+        set_setting(conn, "restrict_dest", "1" if restrict_dest == "1" else "0")
+        set_setting(conn, "tcp_allow_domains", " ".join(dlist))
         if cf_api_token.strip():
             set_setting(conn, "cf_api_token_enc", encrypt(cf_api_token.strip()))
         set_flash(conn, sess, "已儲存")
@@ -1539,6 +1844,25 @@ def admin_test_email(request: Request, csrf: str = Form(""), to: str = Form(""))
     return back("/admin/settings")
 
 
+@app.post("/admin/backup")
+def admin_backup(request: Request, csrf: str = Form(""), password: str = Form("")):
+    ip = "admin:" + client_ip(request)
+    with db() as conn:
+        sess = require_admin(conn, request, csrf)
+        if login_limiter.blocked(ip):
+            set_flash(conn, sess, "!失敗太多次，請 10 分鐘後再試")
+            return back("/admin/settings")
+        if not verify_password(password, get_setting(conn, "admin_password_hash") or _DUMMY_HASH):
+            login_limiter.fail(ip)
+            set_flash(conn, sess, "!管理員密碼錯誤")
+            return back("/admin/settings")
+        login_limiter.reset(ip)
+    data = backup_zip_bytes()
+    name = f"distaccel-backup-{now().astimezone(TZ).strftime('%Y%m%d-%H%M')}.zip"
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @app.get("/")
 def root():
     return back("/admin")
@@ -1556,7 +1880,12 @@ def cli() -> None:
     p_init.add_argument("--server-psk")
     sub.add_parser("set-admin-password")
     sub.add_parser("new-agent-token")
+    sub.add_parser("backup", help="備份資料庫與加密金鑰（保留 14 天）")
     args = parser.parse_args()
+
+    if args.cmd == "backup":
+        print("備份完成：", run_backup())
+        return
 
     os.makedirs(DATA_DIR, exist_ok=True)
     with db() as conn:

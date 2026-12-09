@@ -59,6 +59,9 @@ def fake_post(url, token, payload):
 
 
 appmod._http_post_json = fake_post
+appmod.HB_MIN_INTERVAL = 0  # 測試裡心跳連發，先關掉頻率限制（後面單獨測）
+os.environ["DISTACCEL_BACKUP_DIR"] = os.path.join(TMP, "backups")
+appmod.BACKUP_DIR = os.environ["DISTACCEL_BACKUP_DIR"]
 
 c = TestClient(appmod.app)
 
@@ -198,12 +201,172 @@ def test_all():
     # 刪除 → 相關紀錄一起清除
     c.post(f"/admin/users/{kevin_id}/delete", data={"csrf": token})
     with appmod.db() as conn:
-        for t in ("usage_sessions", "daily_usage", "ip_log"):
+        for t in ("usage_sessions", "daily_usage", "server_daily", "ip_log", "alerts"):
             assert conn.execute(f"SELECT COUNT(*) FROM {t} WHERE user_id = ?", (int(kevin_id),)).fetchone()[0] == 0
 
     # CSRF
     assert c.post("/admin/users/create", data={"csrf": "bad", "username": "zz"}).status_code == 400
+
+    test_hardening(token)
+    test_singbox_and_usage(token)
+    test_backup(token)
     print("ALL TESTS PASSED")
+
+
+def test_hardening(token):
+    # CSP：每次不同的 nonce，所有 script 都帶 nonce，沒有 inline 事件
+    r1, r2 = c.get("/admin"), c.get("/admin")
+    csp = r1.headers["content-security-policy"]
+    n1 = re.search(r"'nonce-([^']+)'", csp).group(1)
+    assert n1 != re.search(r"'nonce-([^']+)'", r2.headers["content-security-policy"]).group(1)
+    assert "unsafe-inline" not in csp.split("script-src")[1].split(";")[0]
+    for page in ("/admin", "/admin/settings", "/admin/logs", "/admin/login"):
+        html = c.get(page).text
+        assert not re.search(r"\son[a-z]+=", html), page
+        for tag in re.findall(r"<script[^>]*>", html):
+            assert "nonce=" in tag, (page, tag)
+    uid = c.get("/admin").text
+    uid = re.search(r'data-href="/admin/users/(\d+)"', uid).group(1)
+    html = c.get(f"/admin/users/{uid}").text
+    assert not re.search(r"\son[a-z]+=", html) and "data-confirm=" in html
+    assert "default-src 'none'" in c.get("/api/health").headers["content-security-policy"]
+    # HSTS 只在 https
+    assert "strict-transport-security" not in c.get("/api/health").headers
+    hc = TestClient(appmod.app, base_url="https://testserver")
+    assert "max-age=" in hc.get("/api/health").headers["strict-transport-security"]
+
+    # 心跳頻率限制
+    FAKE_IP["ip"] = "1.1.1.1"
+    tok = c.post("/api/login", json={"username": "gr", "password": "gr-pass-1"}).json()["token"]
+    appmod.HB_MIN_INTERVAL = 4.0
+    sid = str(uuid.uuid4())
+    assert hb(tok, sid, up=10).status_code == 200
+    assert hb(tok, sid, up=10).status_code == 429          # 太快
+    assert hb(tok, sid, state="disconnected").status_code == 200  # 斷線一律接受
+    appmod.HB_MIN_INTERVAL = 0
+    # 每小時新連線上限
+    codes = [hb(tok, str(uuid.uuid4())).status_code for _ in range(appmod.NEW_SESSIONS_PER_HOUR + 2)]
+    assert codes.count(429) >= 2 and codes[0] == 200
+    # 速率上限
+    with appmod.db() as conn:
+        conn.execute("DELETE FROM usage_sessions")
+    sid = str(uuid.uuid4())
+    hb(tok, sid, up_bps=1e15, down_bps=1e15)
+    gid = next(k for k, v in c.get("/admin/api/live").json()["users"].items() if v["online"])
+    assert c.get("/admin/api/live").json()["users"][gid]["down_bps"] <= appmod.MAX_BPS
+    hb(tok, sid, state="disconnected")
+
+
+def test_singbox_and_usage(token):
+    H = {"Authorization": f"Bearer {AGENT}"}
+    assert c.get("/internal/singbox").status_code == 401
+    # 開啟限制 + 白名單
+    base = {"csrf": token, "entry_addr": "34.80.195.75", "port": "24443", "processes": "cs2.exe",
+            "cf_account_id": "a" * 32, "mail_from": "noreply@dist.gg", "download_url": "", "logo_url": ""}
+    r = c.post("/admin/settings", data={**base, "restrict_dest": "1", "tcp_allow_domains": "bad domain!"})
+    assert "網域格式不對" in flash_of(r.text)
+    r = c.post("/admin/settings", data={**base, "restrict_dest": "1",
+                                        "tcp_allow_domains": "*.5eplay.com\nsteampowered.com STEAMPOWERED.com"})
+    assert "已儲存" in flash_of(r.text)
+    sb = c.get("/internal/singbox", headers=H).json()
+    users = {u["name"] for u in sb["inbounds"][0]["users"]}
+    tags = {o["tag"] for o in sb["outbounds"]}
+    rules = sb["route"]["rules"]
+    assert rules[0]["action"] == "resolve" and rules[1] == {"ip_is_private": True, "action": "reject"}
+    logical = rules[2]
+    assert logical["type"] == "logical" and logical["action"] == "reject"
+    assert {"domain_suffix": ["5eplay.com", "steampowered.com"], "invert": True} in logical["rules"]
+    assert sb["route"]["rule_set"][0]["path"] == "/etc/sing-box/geoip-cn.srs"
+    user_rules = [r for r in rules if "auth_user" in r]
+    assert {r["auth_user"][0] for r in user_rules} == users
+    assert all(r["outbound"] in tags for r in user_rules)
+    clash = sb["experimental"]["clash_api"]
+    assert clash["external_controller"].startswith("127.0.0.1:") and len(clash["secret"]) >= 20
+    assert c.get("/internal/singbox", headers=H).json()["experimental"]["clash_api"]["secret"] == clash["secret"]
+    validate_schema(sb)
+    # 關閉限制 → 沒有 logical 規則與 rule_set，但仍擋內網
+    c.post("/admin/settings", data={**base, "tcp_allow_domains": "5eplay.com"})
+    sb2 = c.get("/internal/singbox", headers=H).json()
+    assert not any(r.get("type") == "logical" for r in sb2["route"]["rules"]) and "rule_set" not in sb2["route"]
+    assert sb2["route"]["rules"][1]["ip_is_private"] is True
+    validate_schema(sb2)
+    assert "未勾選" not in c.get("/admin/settings").text
+
+    # 伺服器實測流量
+    gr = next(u for u in user_rules if u["auth_user"] == ["gr"])["outbound"]
+    gid = int(gr[2:])
+    assert c.post("/internal/usage", json={"users": {}}).status_code == 401
+    assert c.post("/internal/usage", headers=H, json={"users": "x"}).status_code == 400
+    with appmod.db() as conn:  # 模擬 gr 剛剛有開 App
+        conn.execute("UPDATE users SET last_seen = ? WHERE id = ?", (appmod.iso(appmod.now()), gid))
+    r = c.post("/internal/usage", headers=H, json={"users": {gr: {"up": 3 << 20, "down": 7 << 20},
+                                                             "u-99999": {"up": 1, "down": 1}, "junk": 5}})
+    assert r.status_code == 200
+    with appmod.db() as conn:
+        d = conn.execute("SELECT * FROM server_daily WHERE user_id = ?", (gid,)).fetchone()
+        assert d["up_bytes"] == 3 << 20 and d["down_bytes"] == 7 << 20
+        assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 0  # 有開 App → 不算異常
+        conn.execute("UPDATE users SET last_seen = '2020-01-01T00:00:00Z' WHERE id = ?", (gid,))
+    # 沒開 App 卻有流量 → 異常（一小時只記一次）
+    for _ in range(2):
+        c.post("/internal/usage", headers=H, json={"users": {gr: {"up": 1 << 20, "down": 1 << 20}}})
+    with appmod.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM alerts WHERE user_id = ?", (gid,)).fetchone()[0] == 1
+    # 小量不算
+    with appmod.db() as conn:
+        conn.execute("DELETE FROM alerts")
+    c.post("/internal/usage", headers=H, json={"users": {gr: {"up": 100, "down": 100}}})
+    with appmod.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 0
+    c.post("/internal/usage", headers=H, json={"users": {gr: {"up": 1 << 20, "down": 0}}})
+    dash = c.get("/admin").text
+    assert "!!" in dash and "伺服器實測" in dash
+    detail = c.get(f"/admin/users/{gid}").text
+    assert "異常紀錄" in detail and "金鑰可能外流" in detail
+    assert "DMIT 最後一次回報流量" in c.get("/admin/settings").text
+
+
+def validate_schema(cfg):
+    path = "/home/claude/sagernet/sing-box/docs/schema.json"
+    try:
+        import jsonschema
+    except ImportError:
+        print("（略過 schema 驗證：沒有 jsonschema）")
+        return
+    if not os.path.exists(path):
+        print("（略過 schema 驗證：沒有 sing-box schema）")
+        return
+    import json
+    schema = json.load(open(path))
+    jsonschema.validate(cfg, schema)
+
+
+def test_backup(token):
+    # CLI 備份
+    out = subprocess.run([sys.executable, os.path.join(HERE, "app.py"), "backup"], env=os.environ,
+                         capture_output=True, text=True, check=True).stdout
+    path = out.split("：", 1)[1].strip()
+    import io
+    import zipfile
+    z = zipfile.ZipFile(path)
+    assert set(z.namelist()) == {"distaccel.db", "secret.key"}
+    assert oct(os.stat(path).st_mode)[-3:] == "600"
+    # 舊備份會被清掉
+    old = os.path.join(appmod.BACKUP_DIR, "distaccel-20000101-000000.zip")
+    open(old, "wb").write(b"x")
+    os.utime(old, (0, 0))
+    appmod.run_backup()
+    assert not os.path.exists(old)
+    # 後台下載：要再輸入一次密碼
+    r = c.post("/admin/backup", data={"csrf": token, "password": "wrong"})
+    assert "密碼錯誤" in flash_of(r.text)
+    r = c.post("/admin/backup", data={"csrf": token, "password": "admin-pass-123"})
+    assert r.headers["content-type"] == "application/zip"
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    snap = os.path.join(TMP, "restored.db")
+    open(snap, "wb").write(z.read("distaccel.db"))
+    assert sqlite3.connect(snap).execute("SELECT COUNT(*) FROM users").fetchone()[0] >= 1
+    assert c.post("/admin/backup", data={"csrf": "bad", "password": "admin-pass-123"}).status_code == 400
 
 
 if __name__ == "__main__":
