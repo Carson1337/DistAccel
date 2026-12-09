@@ -1,3 +1,3 @@
 ```
-Beta test for Dist direct
+Beta Test for Dist Direct.
 ```
