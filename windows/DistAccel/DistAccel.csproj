@@ -22,4 +22,9 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
   </ItemGroup>
 
+  <!-- 把 Dist.png 放在 windows/DistAccel/Assets/ 就會自動打包；沒放就顯示文字 -->
+  <ItemGroup Condition="Exists('Assets\Dist.png')">
+    <Resource Include="Assets\Dist.png" />
+  </ItemGroup>
+
 </Project>

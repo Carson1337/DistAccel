@@ -16,6 +16,8 @@ public sealed class CoreException : Exception
     public CoreException(string message) : base(message) { }
 }
 
+public sealed record ConnInfo(string Id, long Upload, long Download);
+
 /// <summary>負責啟動／停止 mihomo 核心（core\distaccel-core.exe）。</summary>
 public sealed class CoreManager
 {
@@ -150,6 +152,41 @@ public sealed class CoreManager
             return doc.RootElement.TryGetProperty("delay", out var d) && d.ValueKind == JsonValueKind.Number
                 ? d.GetInt32()
                 : (int?)null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>目前走加速節點的連線（累計上傳／下載位元組）；失敗回傳 null。</summary>
+    public async Task<List<ConnInfo>?> GetProxyConnectionsAsync(string proxyName)
+    {
+        if (!IsRunning) return null;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_apiPort}/connections");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _secret);
+            using var resp = await _http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+
+            var list = new List<ConnInfo>();
+            if (!doc.RootElement.TryGetProperty("connections", out var conns) || conns.ValueKind != JsonValueKind.Array)
+                return list;
+
+            foreach (var c in conns.EnumerateArray())
+            {
+                var viaProxy = c.TryGetProperty("chains", out var chains) &&
+                               chains.ValueKind == JsonValueKind.Array &&
+                               chains.EnumerateArray().Any(x => x.GetString() == proxyName);
+                if (!viaProxy) continue;
+                list.Add(new ConnInfo(
+                    c.GetProperty("id").GetString() ?? "",
+                    c.TryGetProperty("upload", out var up) ? up.GetInt64() : 0,
+                    c.TryGetProperty("download", out var down) ? down.GetInt64() : 0));
+            }
+            return list;
         }
         catch
         {

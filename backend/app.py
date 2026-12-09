@@ -240,6 +240,7 @@ proxies:
 
 tun:
   enable: true
+  device: "DIST Direct"
   stack: system
   auto-route: true
   auto-detect-interface: true

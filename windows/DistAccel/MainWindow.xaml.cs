@@ -1,8 +1,10 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace DistAccel;
@@ -12,10 +14,21 @@ public partial class MainWindow : Window
     private readonly ApiClient _api = new();
     private readonly CoreManager _core = new();
     private readonly DispatcherTimer _latencyTimer = new() { Interval = TimeSpan.FromSeconds(5) };
+    private readonly DispatcherTimer _trafficTimer = new() { Interval = TimeSpan.FromSeconds(1) };
 
     private string? _token;
     private ConfigResponse? _config;
     private bool _busy;
+
+    // 流量統計（只算走加速節點的連線）
+    private readonly Dictionary<string, (long Up, long Down)> _lastConn = new();
+    private long _totalUp, _totalDown;
+    private DateTime _lastTrafficAt;
+    private bool _trafficPolling;
+
+    private static readonly Brush BarGreen = Frozen(Color.FromRgb(0x3F, 0xB9, 0x50));
+    private static readonly Brush BarYellow = Frozen(Color.FromRgb(0xD2, 0x99, 0x22));
+    private static readonly Brush BarRed = Frozen(Color.FromRgb(0xE5, 0x53, 0x4B));
 
     // 會跟我們搶虛擬網卡的程式
     private static readonly string[] ConflictProcesses =
@@ -24,10 +37,41 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        LoadLogo();
+        VersionText.Text = "v" + (Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0");
+
         _core.Exited += OnCoreExited;
         _latencyTimer.Tick += async (_, _) => await RefreshLatencyAsync();
+        _trafficTimer.Tick += async (_, _) => await RefreshTrafficAsync();
         Loaded += OnLoaded;
         Closing += OnClosing;
+    }
+
+    private static Brush Frozen(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
+    /// <summary>Assets/Dist.png 存在就用圖片，不存在就顯示文字 DIST。</summary>
+    private void LoadLogo()
+    {
+        try
+        {
+            var img = new BitmapImage(new Uri("pack://application:,,,/Assets/Dist.png", UriKind.Absolute));
+            HeaderLogo.Source = img;
+            LoginLogo.Source = img;
+            HeaderLogo.Visibility = Visibility.Visible;
+            LoginLogo.Visibility = Visibility.Visible;
+            HeaderLogoText.Visibility = Visibility.Collapsed;
+            LoginLogoText.Visibility = Visibility.Collapsed;
+            Icon = img;
+        }
+        catch
+        {
+            // 沒有放圖片就維持文字
+        }
     }
 
     // ------------------------------------------------------------ 啟動與登入
@@ -110,7 +154,7 @@ public partial class MainWindow : Window
         try
         {
             _config = await _api.GetConfigAsync(_token);
-            ProcessesText.Text = string.Join("、", _config.Processes);
+            ProcessList.ItemsSource = _config.Processes;
             UserText.Text = $"已登入：{_config.Username}";
             ErrorText.Text = "";
             return true;
@@ -165,8 +209,10 @@ public partial class MainWindow : Window
                 return;
             }
             await _core.StartAsync(_config.Yaml);
+            ResetTraffic();
             SetConnectedUi();
             _latencyTimer.Start();
+            _trafficTimer.Start();
             await RefreshLatencyAsync();
         }
         catch (CoreException ex)
@@ -184,6 +230,7 @@ public partial class MainWindow : Window
     private void StopAcceleration()
     {
         _latencyTimer.Stop();
+        _trafficTimer.Stop();
         _core.Stop();
         SetDisconnectedUi();
     }
@@ -193,29 +240,125 @@ public partial class MainWindow : Window
         Dispatcher.Invoke(() =>
         {
             _latencyTimer.Stop();
+            _trafficTimer.Stop();
             SetDisconnectedUi();
             ErrorText.Text = "加速核心意外停止，請再按一次開始。" +
                              (string.IsNullOrWhiteSpace(lastLog) ? "" : "\n" + lastLog);
         });
     }
 
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        _latencyTimer.Stop();
+        _trafficTimer.Stop();
+        _core.Stop();
+    }
+
+    // ------------------------------------------------------------ 延遲
+
     private async Task RefreshLatencyAsync()
     {
         if (!_core.IsRunning || _config is null) return;
         var delay = await _core.GetDelayAsync(_config.ProxyName);
-        LatencyText.Text = delay is null ? "香港節點延遲：逾時" : $"香港節點延遲：{delay} ms";
+        LatencyRow.Visibility = Visibility.Visible;
+
+        if (delay is null)
+        {
+            LatencyText.Text = "逾時";
+            SetBars(0, BarRed);
+            return;
+        }
+        LatencyText.Text = $"{delay} ms";
+        if (delay < 60) SetBars(3, BarGreen);
+        else if (delay < 120) SetBars(2, BarYellow);
+        else SetBars(1, BarRed);
     }
 
-    private void OnClosing(object? sender, CancelEventArgs e)
+    private void SetBars(int lit, Brush color)
     {
-        _latencyTimer.Stop();
-        _core.Stop();
+        var off = (Brush)FindResource("Line");
+        Bar1.Fill = lit >= 1 ? color : off;
+        Bar2.Fill = lit >= 2 ? color : off;
+        Bar3.Fill = lit >= 3 ? color : off;
     }
+
+    // ------------------------------------------------------------ 流量
+
+    private void ResetTraffic()
+    {
+        _lastConn.Clear();
+        _totalUp = _totalDown = 0;
+        _lastTrafficAt = DateTime.UtcNow;
+        InRateText.Text = OutRateText.Text = "0 Kbps";
+        TotalText.Text = "↓ 0 B   ↑ 0 B";
+    }
+
+    private async Task RefreshTrafficAsync()
+    {
+        if (_trafficPolling || !_core.IsRunning || _config is null) return;
+        _trafficPolling = true;
+        try
+        {
+            var conns = await _core.GetProxyConnectionsAsync(_config.ProxyName);
+            if (conns is null) return;
+
+            var now = DateTime.UtcNow;
+            var seconds = Math.Max(0.2, (now - _lastTrafficAt).TotalSeconds);
+            _lastTrafficAt = now;
+
+            long dUp = 0, dDown = 0;
+            var seen = new HashSet<string>();
+            foreach (var c in conns)
+            {
+                seen.Add(c.Id);
+                _lastConn.TryGetValue(c.Id, out var prev);
+                dUp += Math.Max(0, c.Upload - prev.Up);
+                dDown += Math.Max(0, c.Download - prev.Down);
+                _lastConn[c.Id] = (c.Upload, c.Download);
+            }
+            foreach (var id in _lastConn.Keys.Where(k => !seen.Contains(k)).ToList())
+                _lastConn.Remove(id);
+
+            _totalUp += dUp;
+            _totalDown += dDown;
+
+            InRateText.Text = FormatRate(dDown * 8 / seconds);
+            OutRateText.Text = FormatRate(dUp * 8 / seconds);
+            TotalText.Text = $"↓ {FormatBytes(_totalDown)}   ↑ {FormatBytes(_totalUp)}";
+        }
+        finally
+        {
+            _trafficPolling = false;
+        }
+    }
+
+    private static string FormatRate(double bitsPerSec)
+    {
+        if (bitsPerSec >= 1_000_000_000) return $"{bitsPerSec / 1_000_000_000:0.00} Gbps";
+        if (bitsPerSec >= 1_000_000) return $"{bitsPerSec / 1_000_000:0.00} Mbps";
+        return $"{bitsPerSec / 1_000:0.0} Kbps";
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1L << 30) return $"{bytes / (double)(1L << 30):0.00} GB";
+        if (bytes >= 1L << 20) return $"{bytes / (double)(1L << 20):0.0} MB";
+        if (bytes >= 1L << 10) return $"{bytes / 1024.0:0.0} KB";
+        return $"{bytes} B";
+    }
+
+    // ------------------------------------------------------------ info
+
+    private void InfoButton_Click(object sender, RoutedEventArgs e) => InfoOverlay.Visibility = Visibility.Visible;
+    private void InfoClose_Click(object sender, RoutedEventArgs e) => InfoOverlay.Visibility = Visibility.Collapsed;
+    private void InfoOverlay_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => InfoOverlay.Visibility = Visibility.Collapsed;
+    private void InfoCard_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) => e.Handled = true; // 點卡片本身不關閉
 
     // ------------------------------------------------------------ 畫面
 
     private void ShowLogin()
     {
+        InfoOverlay.Visibility = Visibility.Collapsed;
         MainPanel.Visibility = Visibility.Collapsed;
         LoginPanel.Visibility = Visibility.Visible;
         UsernameBox.Focus();
@@ -248,6 +391,7 @@ public partial class MainWindow : Window
         PowerLabel.Text = "開始加速";
         PowerIcon.Foreground = (Brush)FindResource("Muted");
         PowerButton.Background = (Brush)FindResource("Card");
-        LatencyText.Text = " ";
+        LatencyRow.Visibility = Visibility.Hidden;
+        InRateText.Text = OutRateText.Text = "0 Kbps";
     }
 }

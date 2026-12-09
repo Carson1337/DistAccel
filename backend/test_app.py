@@ -96,6 +96,7 @@ def test_all():
         "MATCH,DIRECT",
     ]
     assert y["tun"]["stack"] == "system" and y["mode"] == "rule"
+    assert y["tun"]["device"] == "DIST Direct"
     assert "external-controller" not in y
 
     # DMIT 同步：無 token / 錯 token / 正確
