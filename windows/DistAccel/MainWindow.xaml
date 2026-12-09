@@ -1,0 +1,69 @@
+<Window x:Class="DistAccel.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DIST 加速器" Width="380" Height="560"
+        ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen"
+        Background="{StaticResource Bg}">
+  <Grid Margin="28,24">
+
+    <!-- 登入畫面 -->
+    <StackPanel x:Name="LoginPanel" VerticalAlignment="Center">
+      <TextBlock Text="DIST" FontSize="40" FontWeight="Bold" HorizontalAlignment="Center"/>
+      <TextBlock Text="CS2 加速器" FontSize="15" Foreground="{StaticResource Muted}" HorizontalAlignment="Center" Margin="0,0,0,32"/>
+
+      <TextBlock Text="帳號" Foreground="{StaticResource Muted}" Margin="0,0,0,6"/>
+      <TextBox x:Name="UsernameBox" Margin="0,0,0,14"/>
+
+      <TextBlock Text="密碼" Foreground="{StaticResource Muted}" Margin="0,0,0,6"/>
+      <PasswordBox x:Name="PasswordBox" Margin="0,0,0,12" KeyDown="PasswordBox_KeyDown"/>
+
+      <CheckBox x:Name="RememberBox" IsChecked="True" Margin="0,0,0,20">
+        <TextBlock Text="記住我" Foreground="{StaticResource Muted}"/>
+      </CheckBox>
+
+      <Button x:Name="LoginButton" Content="登入" Style="{StaticResource Primary}" Click="LoginButton_Click"/>
+      <TextBlock x:Name="LoginError" Foreground="{StaticResource Red}" TextWrapping="Wrap" Margin="0,14,0,0" HorizontalAlignment="Center"/>
+    </StackPanel>
+
+    <!-- 主畫面 -->
+    <Grid x:Name="MainPanel" Visibility="Collapsed">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+
+      <DockPanel Grid.Row="0">
+        <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Click="LogoutButton_Click" VerticalAlignment="Center">
+          <TextBlock Text="登出" Foreground="{StaticResource Muted}"/>
+        </Button>
+        <StackPanel>
+          <TextBlock Text="DIST 加速器" FontSize="18" FontWeight="Bold"/>
+          <TextBlock x:Name="UserText" Foreground="{StaticResource Muted}" FontSize="13"/>
+        </StackPanel>
+      </DockPanel>
+
+      <StackPanel Grid.Row="1" VerticalAlignment="Center">
+        <Button x:Name="PowerButton" Style="{StaticResource PowerButton}" Width="170" Height="170"
+                Background="{StaticResource Card}" Click="PowerButton_Click">
+          <StackPanel>
+            <TextBlock x:Name="PowerIcon" Text="⏻" FontSize="46" HorizontalAlignment="Center" Foreground="{StaticResource Muted}"/>
+            <TextBlock x:Name="PowerLabel" Text="開始加速" FontSize="16" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+          </StackPanel>
+        </Button>
+
+        <TextBlock x:Name="StatusText" Text="未連線" FontSize="15" HorizontalAlignment="Center" Margin="0,22,0,4"/>
+        <TextBlock x:Name="LatencyText" Text=" " FontSize="13" Foreground="{StaticResource Muted}" HorizontalAlignment="Center"/>
+        <TextBlock x:Name="ErrorText" Foreground="{StaticResource Red}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,10,0,0"/>
+      </StackPanel>
+
+      <Border Grid.Row="2" Background="{StaticResource Card}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10">
+        <StackPanel>
+          <TextBlock Text="加速的程式" Foreground="{StaticResource Muted}" FontSize="12"/>
+          <TextBlock x:Name="ProcessesText" Text="—" TextWrapping="Wrap" FontSize="13" Margin="0,4,0,0"/>
+          <TextBlock Text="其他程式（下載、影片、網頁）都走你自己的網路" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,6,0,0"/>
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Grid>
+</Window>
